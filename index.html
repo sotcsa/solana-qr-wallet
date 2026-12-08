@@ -42,25 +42,51 @@
   .uri { margin-top: 12px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); word-break: break-all; background: #0f1116; border: 1px solid var(--line); border-radius: 9px; padding: 10px; }
   .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
   .meta { font-size: 12px; color: var(--muted); margin-top: 8px; text-align: center; }
+  .chainrow { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+  .chainrow .hint { font-size: 12px; color: var(--muted); flex: 1; min-width: 180px; }
+  .chain { margin-top: 10px; border: 1px solid var(--line); border-left-width: 4px; border-radius: 9px; padding: 10px 12px; font-size: 13px; background: #0f1116; }
+  .chain.ok { border-left-color: var(--accent2); } .chain.info { border-left-color: #5aa9ff; }
+  .chain.warn { border-left-color: var(--warn); } .chain.bad { border-left-color: var(--err); background: #1d1214; }
+  .chain.stale { opacity: .55; border-left-color: var(--line); }
+  .chain .title { font-weight: 700; font-size: 14px; }
+  .chain .detail { color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .chain ul { list-style: none; padding: 0; margin: 8px 0 0; }
+  .chain li { margin-top: 4px; }
+  .chain .act { margin-top: 10px; }
+  .lvl-ok { color: var(--accent2); } .lvl-info { color: #5aa9ff; } .lvl-warn { color: var(--warn); } .lvl-bad { color: var(--err); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .chunks { margin-top: 10px; text-align: center; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; line-height: 1.8; letter-spacing: .02em; }
+  .chunks span { display: inline-block; padding: 0 3px; margin: 0 1px; border-radius: 4px; color: var(--muted); }
+  .chunks span.edge { color: var(--text); background: #2a2140; font-weight: 700; }
+  .qrbox { position: relative; }
+  .qrbox.blocked canvas { filter: blur(6px) grayscale(1); opacity: .35; }
+  .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; text-align: center; color: #b00020; font-weight: 700; }
+  .overlay button { background: #fff; color: #333; border-color: #bbb; font-weight: 400; }
   .note { font-size: 13px; color: var(--muted); margin-top: 20px; }
   @media print {
     body { background: #fff; color: #000; }
     .noprint, .sub, h1 { display: none !important; }
     .grid { display: block; } .card { border: none; background: none; }
     .uri { color: #000; background: none; }
+    .chunks span { color: #000; } .chunks span.edge { background: #eee; }
   }
 </style>
 </head>
 <body>
 <main>
   <h1><span>Solana</span> QR generátor</h1>
-  <p class="sub">Teljesen offline működik: nincs külső könyvtár, nincs hálózati hívás. A QR-kód a böngésződben készül.</p>
+  <p class="sub">Teljesen offline működik: nincs külső könyvtár, nincs hálózati hívás. A QR-kód a böngésződben készül. A láncon ellenőrzés opcionális, csak gombnyomásra használ hálózatot.</p>
 
   <div class="grid">
     <section class="card noprint">
       <label for="addr">Wallet cím (címzett) <small>– base58, 32 bájt</small></label>
       <input id="addr" class="mono" placeholder="pl. 7xKX…" autocomplete="off" spellcheck="false">
       <div id="addrMsg" class="msg"></div>
+      <div id="chainRow" class="chainrow" hidden>
+        <button type="button" id="checkBtn">Ellenőrzés a láncon</button>
+        <span class="hint">A cím ekkor elküldésre kerül egy Solana RPC-szolgáltatónak (<span id="rpcName"></span>).</span>
+      </div>
+      <div id="chain" class="chain" hidden></div>
 
       <label>QR tartalma</label>
       <div class="seg" id="modeSeg">
@@ -120,11 +146,24 @@
           </select>
         </details>
       </div>
+
+      <details>
+        <summary>Láncon ellenőrzés beállításai</summary>
+        <label for="rpcSel">RPC-szolgáltató</label>
+        <select id="rpcSel">
+          <option value="https://solana-rpc.publicnode.com">Mainnet – PublicNode (alapértelmezett)</option>
+          <option value="https://api.devnet.solana.com">Devnet – Solana (teszteléshez)</option>
+          <option value="custom">Saját RPC URL…</option>
+        </select>
+        <input id="rpcCustom" class="mono" placeholder="https://…" autocomplete="off" spellcheck="false" hidden style="margin-top:8px">
+        <div id="rpcMsg" class="msg" style="color:var(--muted)">Hálózati kérés csak az „Ellenőrzés a láncon” gomb megnyomásakor történik. A beállítás ebben a böngészőben marad.</div>
+      </details>
     </section>
 
     <section class="card">
       <div class="qrbox" id="qrbox"><div class="placeholder">Add meg a wallet címet a QR-kód elkészítéséhez.</div></div>
       <div class="caption" id="caption"></div>
+      <div class="chunks" id="chunks" title="A cím négyes csoportokban – vesd össze a tárcádban látott címmel"></div>
       <div class="uri" id="uri" hidden></div>
       <div class="meta" id="meta"></div>
       <div class="actions noprint">
@@ -421,10 +460,173 @@ function validPubkey(s) {
   return !!b && b.length === 32 && b58encode(b) === s;
 }
 
+/* ===================== ed25519 görbe-ellenőrzés + PDA ===================== */
+// Egy Solana-cím normál kulcspár, ha a 32 bájt egy érvényes ed25519 pont.
+// A PDA-k (program derived address) szándékosan a görbén kívül esnek: nincs hozzájuk privát kulcs.
+const ED = (() => {
+  const P = 2n ** 255n - 19n;
+  const mod = (a) => { a %= P; return a < 0n ? a + P : a; };
+  const pow = (b, e) => { let r = 1n; b = mod(b); while (e > 0n) { if (e & 1n) r = r * b % P; b = b * b % P; e >>= 1n; } return r; };
+  const D = mod(-121665n * pow(121666n, P - 2n));
+  function isOnCurve(bytes) {
+    let y = 0n;
+    for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+    y = mod(y);
+    const y2 = y * y % P, u = mod(y2 - 1n), v = mod(D * y2 + 1n);
+    const v3 = v * v % P * v % P, v7 = v3 * v3 % P * v % P;
+    const x = u * v3 % P * pow(u * v7 % P, (P - 5n) / 8n) % P;
+    const vx2 = v * x % P * x % P;
+    return vx2 === u || vx2 === mod(-u);
+  }
+  return { isOnCurve };
+})();
+
+const PROGRAM = {
+  SYSTEM: "11111111111111111111111111111111",
+  TOKEN: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  TOKEN22: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  ATA: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+};
+const OWNER_NAMES = {
+  "Stake11111111111111111111111111111111111111": "Stake program (stake account)",
+  "Vote111111111111111111111111111111111111111": "Vote program (validátor vote account)",
+  "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf": "Squads multisig",
+  "BPFLoaderUpgradeab1e11111111111111111111111": "BPF Loader (program adat)",
+};
+const KNOWN_MINTS = {
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": { sym: "USDC", decimals: 6 },
+  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYb": { sym: "USDT", decimals: 6 },
+};
+const mintDecimals = {}; // egyéni mintek láncról lekért tizedesjegyei
+
+async function sha256(bytes) {
+  if (!(window.crypto && crypto.subtle)) throw new Error("no-subtle");
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+async function findProgramAddress(seeds, programId) {
+  const prog = Uint8Array.from(b58decode(programId));
+  const tag = new TextEncoder().encode("ProgramDerivedAddress");
+  for (let bump = 255; bump >= 0; bump--) {
+    const parts = [...seeds, Uint8Array.of(bump), prog, tag];
+    const buf = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+    const h = await sha256(buf);
+    if (!ED.isOnCurve(h)) return b58encode(Array.from(h));
+  }
+  throw new Error("Nem található PDA");
+}
+const deriveAta = (owner, mint, tokenProgram) =>
+  findProgramAddress([owner, tokenProgram, mint].map(a => Uint8Array.from(b58decode(a))), PROGRAM.ATA);
+
+/* ===================== Solana JSON-RPC ===================== */
+async function rpc(url, method, params) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 10000);
+  let res, json;
+  try {
+    res = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: ctrl.signal,
+    });
+    json = await res.json().catch(() => null);
+  } catch (e) {
+    throw new Error(e.name === "AbortError" ? "Az RPC nem válaszolt 10 másodpercen belül." : "Nem sikerült elérni a hálózatot vagy az RPC-szolgáltatót.");
+  } finally { clearTimeout(t); }
+  const err = json && json.error;
+  if (res.status === 429 || (err && err.code === 429)) throw new Error("Túl sok kérés. Próbáld újra kicsit később, vagy állíts be saját RPC-t.");
+  if (res.status === 403 || (err && err.code === 403)) throw new Error("Az RPC-szolgáltató elutasította a böngészőből érkező kérést. Válassz másik RPC-t.");
+  if (err) throw new Error("RPC hiba: " + (err.message || "ismeretlen"));
+  if (!res.ok || !json) throw new Error("Váratlan RPC válasz (HTTP " + res.status + ").");
+  return json.result;
+}
+
+const LEVELS = ["ok", "info", "warn", "bad"];
+const worst = (...ls) => ls.reduce((a, b) => (LEVELS.indexOf(b) > LEVELS.indexOf(a) ? b : a), "ok");
+const fmtNum = (n, max = 9) => Number(n).toLocaleString("hu-HU", { maximumFractionDigits: max });
+const fmtSol = (lamports) => fmtNum(lamports / 1e9);
+const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleString("hu-HU", { dateStyle: "medium", timeStyle: "short" }) : "ismeretlen");
+const short = (a) => a.slice(0, 4) + "…" + a.slice(-4);
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// Az ellenőrzés maga: tiszta függvény, a UI-tól független (tesztelhető).
+async function checkOnChain(url, addr, mint) {
+  const call = (m, p) => rpc(url, m, p);
+  const [acc, sigs] = await Promise.all([
+    call("getAccountInfo", [addr, { encoding: "jsonParsed", commitment: "confirmed" }]),
+    call("getSignaturesForAddress", [addr, { limit: 1 }]).catch(() => null),
+  ]);
+  const v = acc && acc.value;
+  const last = sigs && sigs[0] ? sigs[0].blockTime : null;
+  const activity = last ? ` · utolsó aktivitás: ${fmtDate(last)}` : "";
+  const items = [];
+  let main, action = null, walletLike = false;
+
+  if (!v) {
+    walletLike = true;
+    if (sigs && sigs.length === 0)
+      main = { lvl: "warn", title: "Új, még soha nem használt cím", detail: "Ezen a címen még nem volt forgalom. Biztos, hogy ez a te walleted címe?" };
+    else
+      main = { lvl: "warn", title: "Jelenleg üres cím (0 SOL)", detail: sigs ? `Volt már forgalma (utoljára: ${fmtDate(last)}), de most nincs rajta semmi. Ha ez a te walleted, rendben van.` : "A forgalmi előzményt nem sikerült lekérdezni." };
+  } else if (v.executable) {
+    main = { lvl: "bad", title: "Ez egy program címe, nem wallet", detail: "Programcímre küldött pénzt általában senki nem tudja visszaszerezni. Ide ne fogadj pénzt." };
+  } else if (v.owner === PROGRAM.SYSTEM) {
+    const empty = v.space === 0 || (Array.isArray(v.data) && v.data[0] === "");
+    if (empty) { walletLike = true; main = { lvl: "ok", title: "Hagyományos wallet", detail: `Egyenleg: ${fmtSol(v.lamports)} SOL${activity}` }; }
+    else main = { lvl: "warn", title: "Különleges rendszer-account (pl. nonce account)", detail: "Nem hagyományos wallet. Csak akkor használd, ha tudod, mi ez." };
+  } else if (v.owner === PROGRAM.TOKEN || v.owner === PROGRAM.TOKEN22) {
+    const p = (v.data && v.data.parsed) || {};
+    if (p.type === "account") {
+      const owner = p.info.owner, sym = (KNOWN_MINTS[p.info.mint] || {}).sym || "token";
+      main = { lvl: "bad", title: "Ez nem wallet, hanem egy token account", detail: `Egy ${sym} token account, amely ehhez a wallethez tartozik: ${owner}. A QR-kódba a wallet címét tedd.` };
+      action = { label: "A tulajdonos wallet címének használata", addr: owner };
+    } else if (p.type === "mint") {
+      main = { lvl: "bad", title: "Ez egy token mint címe, nem wallet", detail: "A mint a token „definíciója”. Ide küldött pénz elveszhet." };
+    } else {
+      main = { lvl: "bad", title: "A token program accountja, nem wallet", detail: "Ide ne fogadj pénzt." };
+    }
+  } else {
+    const name = OWNER_NAMES[v.owner] || "egy program";
+    main = { lvl: "warn", title: "Program tulajdonában álló cím", detail: `Tulajdonos: ${name} (${short(v.owner)}). Nem hagyományos wallet (pl. multisig vagy stake account). Csak akkor használd, ha tudod, mi ez. Egyenleg: ${fmtSol(v.lamports)} SOL.` };
+  }
+
+  if (mint && walletLike) {
+    let tokenProgram = PROGRAM.TOKEN, sym = (KNOWN_MINTS[mint] || {}).sym, ok = true;
+    if (!KNOWN_MINTS[mint]) {
+      const m = (await call("getAccountInfo", [mint, { encoding: "jsonParsed" }])).value;
+      const isMint = m && (m.owner === PROGRAM.TOKEN || m.owner === PROGRAM.TOKEN22) && m.data && m.data.parsed && m.data.parsed.type === "mint";
+      if (!isMint) { ok = false; items.push({ lvl: "bad", text: "A megadott token mint cím a láncon nem token mint. Ellenőrizd a mint címet." }); }
+      else {
+        tokenProgram = m.owner; sym = null;
+        const dec = m.data.parsed.info.decimals;
+        mintDecimals[mint] = dec;
+        items.push({ lvl: "ok", text: `Token mint rendben: ${dec} tizedesjegy${tokenProgram === PROGRAM.TOKEN22 ? " (Token-2022)" : ""}.` });
+      }
+    }
+    if (ok) {
+      let ata = null;
+      try { ata = await deriveAta(addr, mint, tokenProgram); }
+      catch { items.push({ lvl: "info", text: "A token account ellenőrzése ebben a böngészőben nem lehetséges (nincs Web Crypto)." }); }
+      if (ata) {
+        const a = (await call("getAccountInfo", [ata, { encoding: "jsonParsed" }])).value;
+        const pa = a && a.data && a.data.parsed;
+        if (pa && pa.type === "account" && pa.info.state === "frozen")
+          items.push({ lvl: "warn", text: `A walletnek ${sym ? "a " + sym + " " : "ehhez a tokenhez tartozó "}token accountja be van fagyasztva (frozen): ilyen token jelenleg nem érkezhet ide.` });
+        else if (pa && pa.type === "account")
+          items.push({ lvl: "ok", text: sym ? `${sym} token account: van (${fmtNum(pa.info.tokenAmount.uiAmountString)} ${sym}).` : `Token account ehhez a tokenhez: van (egyenleg: ${fmtNum(pa.info.tokenAmount.uiAmountString)}).` });
+        else
+          items.push({ lvl: "info", text: `Ennek a walletnek még nincs ${sym ? sym + " " : ""}token accountja${sym ? "" : " ehhez a tokenhez"}. Ez nem hiba: a küldő tárcája létrehozza, kb. 0,002 SOL díj ellenében.` });
+      }
+    }
+  }
+  return { main, items, action, level: worst(main.lvl, ...items.map(i => i.lvl)) };
+}
+
 /* ===================== UI ===================== */
 const $ = (id) => document.getElementById(id);
 let mode = "pay";
 let current = null; // { qr, content }
+let chain = null;   // { key, status: 'loading'|'done'|'error', result, error, override }
+let checkSeq = 0;
 
 function setMsg(el, text, cls) { el.textContent = text || ""; el.className = "msg" + (cls ? " " + cls : ""); }
 
@@ -434,6 +636,8 @@ function buildContent() {
 
   if (!addr) { setMsg($("addrMsg"), ""); ok = false; }
   else if (!validPubkey(addr)) { setMsg($("addrMsg"), "Érvénytelen Solana cím (base58, 32 bájtos nyilvános kulcs kell).", "err"); ok = false; }
+  else if (!ED.isOnCurve(b58decode(addr)))
+    setMsg($("addrMsg"), "⚠ Formailag érvényes, de nem normál kulcspár (PDA): nincs hozzá privát kulcs. Csak akkor használd, ha tudod, mi ez (pl. multisig vagy program címe).", "warn");
   else setMsg($("addrMsg"), "✓ Érvényes cím", "ok");
 
   if (mode === "raw") return ok ? { content: addr, caption: "" } : null;
@@ -446,7 +650,7 @@ function buildContent() {
   let decimals = 9, symbol = "SOL";
   if (tokenSel === "custom") {
     mint = $("mint").value.trim();
-    symbol = "token"; decimals = null;
+    symbol = "token"; decimals = mintDecimals[mint] ?? null;
     if (!mint) { setMsg($("mintMsg"), "Add meg a token mint címét.", "err"); ok = false; }
     else if (!validPubkey(mint)) { setMsg($("mintMsg"), "Érvénytelen mint cím.", "err"); ok = false; }
     else setMsg($("mintMsg"), "");
@@ -486,10 +690,89 @@ function buildContent() {
   return { content, caption };
 }
 
+/* ---- láncon ellenőrzés: UI ---- */
+function rpcUrl() {
+  const sel = $("rpcSel").value;
+  return sel === "custom" ? $("rpcCustom").value.trim() : sel;
+}
+const rpcUrlValid = (u) => /^https:\/\/[^\s]+$/i.test(u);
+function effectiveMint() {
+  if (mode !== "pay") return "";
+  const t = $("token").value;
+  return t === "custom" ? $("mint").value.trim() : t;
+}
+const checkKey = () => [$("addr").value.trim(), effectiveMint(), rpcUrl()].join("|");
+
+async function runCheck() {
+  const addr = $("addr").value.trim(), url = rpcUrl();
+  if (!validPubkey(addr) || !rpcUrlValid(url)) return;
+  let mint = effectiveMint();
+  if (mint && !validPubkey(mint)) mint = "";
+  const key = checkKey(), seq = ++checkSeq;
+  chain = { key, status: "loading" };
+  render();
+  try {
+    const result = await checkOnChain(url, addr, mint);
+    if (seq !== checkSeq) return;
+    chain = { key, status: "done", result, override: false };
+  } catch (e) {
+    if (seq !== checkSeq) return;
+    chain = { key, status: "error", error: e.message };
+  }
+  render();
+}
+
+function renderChain(addrValid) {
+  const url = rpcUrl(), urlOk = rpcUrlValid(url);
+  $("chainRow").hidden = !addrValid;
+  $("rpcName").textContent = urlOk ? new URL(url).host : "nincs érvényes RPC URL";
+  const btn = $("checkBtn");
+  const loading = chain && chain.status === "loading" && chain.key === checkKey();
+  btn.disabled = !urlOk || loading;
+  btn.textContent = loading ? "Ellenőrzés…" : (chain && chain.key === checkKey() && chain.status !== "loading" ? "Újraellenőrzés" : "Ellenőrzés a láncon");
+  setMsg($("rpcMsg"), $("rpcSel").value === "custom" && !urlOk ? "Adj meg egy https:// kezdetű RPC URL-t." :
+    "Hálózati kérés csak az „Ellenőrzés a láncon” gomb megnyomásakor történik. A beállítás ebben a böngészőben marad.",
+    $("rpcSel").value === "custom" && !urlOk ? "err" : "");
+  $("rpcMsg").style.color = $("rpcMsg").classList.contains("err") ? "" : "var(--muted)";
+
+  const box = $("chain");
+  if (!addrValid || !chain || chain.status === "loading") { box.hidden = true; return false; }
+  const stale = chain.key !== checkKey();
+  box.hidden = false;
+  if (chain.status === "error") {
+    box.className = "chain warn" + (stale ? " stale" : "");
+    box.innerHTML = `<div class="title lvl-warn">Nem sikerült ellenőrizni</div><div class="detail">${esc(chain.error)} A QR-kód ettől még használható.</div>`;
+    return false;
+  }
+  const r = chain.result, icon = { ok: "✓", info: "ℹ", warn: "⚠", bad: "✕" };
+  let html = `<div class="title lvl-${r.main.lvl}">${icon[r.main.lvl]} ${esc(r.main.title)}</div>`;
+  if (r.main.detail) html += `<div class="detail">${esc(r.main.detail)}</div>`;
+  if (r.items.length) html += "<ul>" + r.items.map(i => `<li class="lvl-${i.lvl}">${icon[i.lvl]} <span style="color:var(--text)">${esc(i.text)}</span></li>`).join("") + "</ul>";
+  if (stale) html += `<div class="detail" style="margin-top:8px">Az adatok azóta megváltoztak – ellenőrizd újra.</div>`;
+  else if (r.action) html += `<div class="act"><button type="button" id="useOwner">${esc(r.action.label)}</button></div>`;
+  html += `<div class="detail" style="margin-top:6px;font-size:11px">Forrás: ${esc(new URL(chain.key.split("|")[2]).host)} – a lánc adatai alapján tett javaslat, nem garancia.</div>`;
+  box.className = "chain " + r.level + (stale ? " stale" : "");
+  box.innerHTML = html;
+  if (!stale && r.action) $("useOwner").onclick = () => { $("addr").value = r.action.addr; runCheck(); };
+  return !stale && r.level === "bad" && !chain.override;
+}
+
+function renderChunks(addr) {
+  const el = $("chunks");
+  if (!addr) { el.innerHTML = ""; return; }
+  const g = addr.match(/.{1,4}/g);
+  el.innerHTML = g.map((c, i) => `<span class="${i === 0 || i === g.length - 1 ? "edge" : ""}">${esc(c)}</span>`).join("");
+}
+
 function render() {
   const built = buildContent();
+  const addr = $("addr").value.trim();
+  const addrValid = validPubkey(addr);
+  const blocked = renderChain(addrValid);
+  renderChunks(built ? addr : "");
   const box = $("qrbox");
   const btns = ["dlPng", "dlSvg", "copy", "print"].map($);
+  box.classList.remove("blocked");
   if (!built) {
     current = null;
     box.innerHTML = '<div class="placeholder">Add meg a wallet címet a QR-kód elkészítéséhez.</div>';
@@ -507,7 +790,15 @@ function render() {
   $("uri").hidden = false; $("uri").textContent = built.content;
   $("caption").textContent = built.caption;
   $("meta").textContent = `QR verzió ${qr.version} · ${qr.size}×${qr.size} modul · hibajavítás ${qr.ecl}`;
-  btns.forEach(b => (b.disabled = false));
+  btns.forEach(b => (b.disabled = blocked));
+  if (blocked) {
+    box.classList.add("blocked");
+    const ov = document.createElement("div");
+    ov.className = "overlay";
+    ov.innerHTML = '<div>A láncon ellenőrzés szerint ez a cím nem wallet.<br>Ezt a QR-kódot ne használd fizetés fogadására.</div><button type="button">Mégis megmutatom</button>';
+    ov.querySelector("button").onclick = () => { chain.override = true; render(); };
+    box.appendChild(ov);
+  }
 }
 
 function drawCanvas(qr, scale, quiet = 4) {
@@ -572,6 +863,22 @@ function updateHint() {
 $("token").onchange = () => { $("mintWrap").hidden = $("token").value !== "custom"; render(); };
 ["addr", "amount", "mint", "label", "message", "memo", "reference"].forEach(id => $(id).addEventListener("input", render));
 $("ecl").onchange = render;
+$("checkBtn").onclick = runCheck;
+
+// RPC beállítás megőrzése (csak ebben a böngészőben)
+try {
+  const saved = JSON.parse(localStorage.getItem("solanaQrRpc") || "null");
+  if (saved) { $("rpcSel").value = saved.sel; $("rpcCustom").value = saved.custom || ""; }
+  if (!$("rpcSel").value) $("rpcSel").selectedIndex = 0;
+} catch {}
+function onRpcChange() {
+  $("rpcCustom").hidden = $("rpcSel").value !== "custom";
+  try { localStorage.setItem("solanaQrRpc", JSON.stringify({ sel: $("rpcSel").value, custom: $("rpcCustom").value.trim() })); } catch {}
+  render();
+}
+$("rpcSel").onchange = onRpcChange;
+$("rpcCustom").addEventListener("input", onRpcChange);
+$("rpcCustom").hidden = $("rpcSel").value !== "custom";
 
 updateHint();
 render();
